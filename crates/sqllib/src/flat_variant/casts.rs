@@ -142,7 +142,7 @@ pub(crate) fn type_string(bytes: &[u8]) -> &'static str {
 }
 
 fn cannot_convert(bytes: &[u8], to: &str) -> Box<SqlRuntimeError> {
-    SqlRuntimeError::from_string(format!(
+    SqlRuntimeError::without_values(format!(
         "variant is {}, which cannot be converted to {}",
         type_string(bytes),
         to,
@@ -507,7 +507,7 @@ impl<T: DecodeFV> DecodeFV for Array<T> {
                 }
                 Ok(items.into())
             }
-            _ => Err(SqlRuntimeError::from_string("not an array".to_string()).into()),
+            _ => Err(SqlRuntimeError::without_values("not an array".to_string()).into()),
         }
     }
 }
@@ -525,7 +525,7 @@ impl<K: DecodeFV + Ord, V: DecodeFV> DecodeFV for Map<K, V> {
                 }
                 Ok(result.into())
             }
-            _ => Err(SqlRuntimeError::from_string("not a map".to_string()).into()),
+            _ => Err(SqlRuntimeError::without_values("not a map".to_string()).into()),
         }
     }
 }
@@ -613,10 +613,13 @@ macro_rules! cast_from_flat_variant_numeric {
                         let dd = DynamicDecimal::new(sig, scale);
                         match <$type>::try_from(dd) {
                             Ok(value) => Ok(Some(value)),
-                            Err(e) => Err(SqlRuntimeError::from_string(format!(
+                            Err(e) => Err(SqlRuntimeError::with_summary(
+    format!("Error converting <value> to {}", crate::tn!($name)),
+    format!(
                                 "Error converting '{sig}' to {}: {}",
                                 crate::tn!($name), e
-                            ))),
+                            ),
+)),
                         }
                     },
                     _ => Ok(None),
@@ -740,10 +743,10 @@ pub fn cast_to_sN_FVN(
 #[doc(hidden)]
 pub fn cast_to_bytes_FV(value: FlatVariant, size: i32, fixed: bool) -> SqlResult<ByteArray> {
     match ByteArray::decode(value.as_bytes()) {
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting VARIANT to BINARY: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting VARIANT to BINARY",
+            format!("Error converting VARIANT to BINARY: {}", e),
+        )),
         Ok(result) => Ok(ByteArray::with_size(result.as_slice(), size, fixed)),
     }
 }
@@ -804,10 +807,15 @@ pub fn cast_to_SqlDecimalN_FV<const P: usize, const S: usize>(
         FVRef::Decimal(sig, scale) => {
             let dd = DynamicDecimal::new(sig, scale);
             match SqlDecimal::<P, S>::try_from(dd) {
-                Err(e) => Err(SqlRuntimeError::from_string(format!(
-                    "Error while converting 'VARIANT({sig}E-{scale})' to DECIMAL({P}, {S}): {}",
-                    e
-                ))),
+                Err(e) => Err(SqlRuntimeError::with_summary(
+                    format!(
+                        "Error while converting 'VARIANT(<value>E-<value>)' to DECIMAL({P}, {S})"
+                    ),
+                    format!(
+                        "Error while converting 'VARIANT({sig}E-{scale})' to DECIMAL({P}, {S}): {}",
+                        e
+                    ),
+                )),
                 Ok(value) => Ok(Some(value)),
             }
         }
@@ -851,10 +859,10 @@ pub fn cast_to_FVN_vecN<T: EncodeFV>(vec: Option<Array<T>>) -> SqlResult<Option<
 pub fn cast_to_vec_FV<T: DecodeFV>(value: FlatVariant) -> SqlResult<Array<T>> {
     match Array::<T>::decode(value.as_bytes()) {
         Ok(value) => Ok(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting VARIANT to ARRAY: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting VARIANT to ARRAY",
+            format!("Error converting VARIANT to ARRAY: {}", e),
+        )),
     }
 }
 
@@ -916,10 +924,10 @@ pub fn cast_to_FVN_mapN<K: EncodeFV, V: EncodeFV>(
 pub fn cast_to_map_FV<K: DecodeFV + Ord, V: DecodeFV>(value: FlatVariant) -> SqlResult<Map<K, V>> {
     match Map::<K, V>::decode(value.as_bytes()) {
         Ok(value) => Ok(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting VARIANT to MAP: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting VARIANT to MAP",
+            format!("Error converting VARIANT to MAP: {}", e),
+        )),
     }
 }
 
