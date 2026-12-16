@@ -28,7 +28,8 @@ use crate::runner::pipeline_logs::{
 use chrono::{DateTime, Utc};
 use feldera_types::config::LegacySpelling;
 use feldera_types::config::{DynamicConfig, DynamicResources, PipelineConfig};
-use feldera_types::error::ErrorResponse;
+use feldera_types::error::DetailedError;
+use feldera_types::error::{ErrorResponse, debug_detail};
 use feldera_types::runtime_status::{
     ExtendedRuntimeStatus, RuntimeDesiredStatus, RuntimeStatus, RuntimeStatusDetails,
     StorageStatusDetails,
@@ -426,12 +427,13 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                             };
                             self.database_error_counter += 1;
                             error!(
-                                pipeline_id = %pipeline_id,
-                                pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
-                                "Automaton encountered a database error after {:.1}s, retrying in {} seconds (retry no. {})... Error was: {e}",
-                                cycle_start.elapsed().as_secs_f64(),
-                                backoff_timeout.as_secs(),
-                                self.database_error_counter
+                                                            pipeline_id = %pipeline_id,
+                                                            pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
+                                                            "Automaton encountered a database error after {:.1}s, retrying in {} seconds (retry no. {})... Error was: {}",
+                                                            cycle_start.elapsed().as_secs_f64(),
+                                                            backoff_timeout.as_secs(),
+                                                            self.database_error_counter,
+                             e.log_message()
                             );
                             poll_timeout = backoff_timeout;
                         }
@@ -1369,8 +1371,9 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                                 warn!(message)
                             }
                             Err(e) => error!(
-                                "Failed to set program status to Pending for pipeline {}: {e}",
-                                self.pipeline_id
+                                "Failed to set program status to Pending for pipeline {}: {}",
+                                self.pipeline_id,
+                                e.log_message()
                             ),
                         }
 
@@ -1380,7 +1383,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                         // Other unexpected status code
                         warn!(
                             "Binary existence check for pipeline {} returned unexpected status code {}: will retry later",
-                            self.pipeline_id, status
+                            self.pipeline_id, status,
                         );
                         Ok(false)
                     }
@@ -1820,10 +1823,18 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                                     storage_status_details: None,
                                 }),
                                 _ => {
+                                    // The message and details can quote a value of the
+                                    // data: the pipeline status has them.
                                     warn!(
                                         pipeline_id = %pipeline_id,
                                         pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
-                                        "Pipeline status is unavailable because the endpoint responded with 503 Service Unavailable: {error_response:?}"
+                                        "Pipeline status is unavailable because the endpoint responded with 503 Service Unavailable. Error code: {}",
+                                        error_response.error_code
+                                    );
+                                    debug!(
+                                        pipeline_id = %pipeline_id,
+                                        "503 Service Unavailable from the pipeline: {}",
+                                        debug_detail(&format!("{error_response:?}"))
                                     );
                                     Ok(ExtendedRuntimeStatus {
                                         runtime_status: RuntimeStatus::Unavailable,
@@ -1850,10 +1861,19 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                             error: format!("Error response cannot be deserialized due to: {e}. Response was:\n{body:#}"),
                         })
                     });
+                    // The message is the fatal error of the pipeline, which can
+                    // quote a value of the data: the pipeline status has it.
                     error!(
                         pipeline_id = %pipeline_id,
                         pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
-                        "Pipeline has fatal runtime error and will be stopped. Error: {error_response:?}"
+                        "Pipeline has fatal runtime error and will be stopped. Error code: {}. \
+                         The pipeline status has the message",
+                        error_response.error_code
+                    );
+                    debug!(
+                        pipeline_id = %pipeline_id,
+                        "Fatal runtime error of the pipeline: {}",
+                        debug_detail(&error_response.message)
                     );
                     Err(error_response)
                 }

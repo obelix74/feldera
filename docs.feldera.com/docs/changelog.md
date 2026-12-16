@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (logs, pipeline manager): the log of the pipeline manager
+  no longer holds the content of records at the `info` level and above. A
+  failed request to a pipeline shows the URL without its query string, which
+  can hold an ad hoc query. A fatal error of a pipeline shows its error code.
+  The API does not change: the status of a pipeline has its fatal error.
+
 - Output connectors: a pipeline that stops while a checkpoint waits for an
   output connector no longer completes that checkpoint if the stop cuts the
   output short. Before, an output connector that gave up a write because of

@@ -5,7 +5,7 @@ use crate::db::storage_postgres::StoragePostgres;
 use crate::db::types::pipeline::ExtendedPipelineDescrMonitoring;
 use crate::db::types::tenant::TenantId;
 use crate::error::ManagerError;
-use crate::runner::error::RunnerError;
+use crate::runner::error::{RunnerError, without_query};
 use crate::runner::pipeline_logs::FollowMode;
 use actix_web::http::header::{self, HeaderValue};
 use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder, http::Method, web::Payload};
@@ -321,7 +321,8 @@ impl RunnerInteraction {
             info!(
                 pipeline = pipeline_name,
                 pipeline_id = "N/A",
-                "HTTP request to pipeline returned status code {status}. Failed request: {request_str}"
+                "HTTP request to pipeline returned status code {status}. Failed request: {}",
+                without_query(&request_str)
             );
         }
 
@@ -350,7 +351,8 @@ impl RunnerInteraction {
                 warn!(
                     pipeline = pipeline_name,
                     pipeline_id = "N/A",
-                    "Rejected the response body of {request_str} (limit {body_size_limit} bytes): {e}"
+                    "Rejected the response body of {} (limit {body_size_limit} bytes): {e}",
+                    without_query(&request_str)
                 );
                 RunnerError::PipelineInteractionInvalidResponse {
                     pipeline_name: pipeline_name.to_string(),
@@ -807,7 +809,8 @@ pub(crate) async fn streaming_proxy(
         info!(
             pipeline = pipeline_name,
             pipeline_id = "N/A",
-            "HTTP request to pipeline returned status code {status}. Failed request: {request_str}"
+            "HTTP request to pipeline returned status code {status}. Failed request: {}",
+            without_query(&request_str)
         );
     }
 
@@ -844,7 +847,8 @@ pub(crate) async fn streaming_proxy(
             info!(
                 pipeline = pipeline_name,
                 pipeline_id = "N/A",
-                "Pipeline closed its connection without TLS close_notify, ending the stream. Request: {request_str}"
+                "Pipeline closed its connection without TLS close_notify, ending the stream. Request: {}",
+                without_query(&request_str)
             );
         }
         future::ready(!is_end_of_stream)
