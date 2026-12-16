@@ -21,10 +21,11 @@ use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_types::retry::ProvideErrorKind;
 use aws_types::region::Region;
 use feldera_storage::tokio::TOKIO;
+use feldera_types::error::debug_detail;
 use feldera_types::transport::dynamodb::DynamoDBWriterConfig;
 use rand::Rng;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::health::{ChunkGuard, RetryHealth};
@@ -367,7 +368,17 @@ impl<'a> ChunkRetries<'a> {
                 self.retries,
                 self.operation,
             );
-            warn!("{error:#}");
+            // The cause can quote an item, so it goes to the debug level only.
+            warn!(
+                "dynamodb output connector '{}' dropped {outstanding} item(s) after {} {} \
+                 retries; the error text is in the log at the debug level",
+                self.endpoint_name, self.retries, self.operation,
+            );
+            debug!(
+                "dynamodb output connector '{}': {}",
+                self.endpoint_name,
+                debug_detail(cause)
+            );
             return Err(error);
         }
         self.retries += 1;
@@ -379,8 +390,17 @@ impl<'a> ChunkRetries<'a> {
             self.policy.budget()
         );
         warn!(
-            "dynamodb output connector '{}' {description}",
-            self.endpoint_name
+            "dynamodb output connector '{}' retrying {} for {outstanding} item(s) (retry {}{}); \
+             the error text is in the log at the debug level",
+            self.endpoint_name,
+            self.operation,
+            self.retries,
+            self.policy.budget()
+        );
+        debug!(
+            "dynamodb output connector '{}': {}",
+            self.endpoint_name,
+            debug_detail(cause)
         );
         self.guard.retrying();
         let delay = (self.policy.delay)(self.retries);
@@ -417,7 +437,16 @@ impl<'a> ChunkRetries<'a> {
             self.endpoint_name,
             self.operation,
         );
-        warn!("{error:#}");
+        warn!(
+            "dynamodb output connector '{}' dropped {outstanding} item(s): {} failed with an \
+             error that a retry cannot fix; the error text is in the log at the debug level",
+            self.endpoint_name, self.operation,
+        );
+        debug!(
+            "dynamodb output connector '{}': {}",
+            self.endpoint_name,
+            debug_detail(cause)
+        );
         error
     }
 

@@ -6,7 +6,8 @@ use crossbeam::sync::ShardedLock;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, Step};
 use feldera_storage::tokio::TOKIO;
-use feldera_types::secret_redaction::SecretRedactor;
+use feldera_types::error::debug_detail;
+use feldera_types::secret_redaction::{SecretRedactor, secret_redactor};
 use serde::{Deserialize, Serializer, ser::SerializeStruct};
 use serde_json::value::RawValue;
 use std::{
@@ -185,7 +186,21 @@ impl HttpOutputEndpointInner {
                     })?;
                     let json_value =
                         serde_json::from_str::<Box<RawValue>>(data_str).map_err(|e| {
-                            error!("Invalid JSON: {data_str}");
+                            // The buffer holds output records.
+                            error!(
+                                "HTTP output endpoint '{}': the encoder produced invalid JSON \
+                                 ({:?} error at line {}, column {}); the start of the output is \
+                                 in the log at the debug level",
+                                self.name,
+                                e.classify(),
+                                e.line(),
+                                e.column()
+                            );
+                            // Redact before the cut: a cut secret no longer matches.
+                            debug!(
+                                "Invalid JSON: {}",
+                                debug_detail(&secret_redactor().redact(data_str))
+                            );
                             anyhow!("received an invalid JSON string from encoder: {e}")
                         })?;
                     struct_serializer
@@ -496,5 +511,60 @@ mod tests {
             receiver.try_recv().is_err(),
             "the endpoint ended a step after the shutdown"
         );
+    }
+
+    /// The log lines of this thread while `f` runs, at `debug` and above.
+    fn capture_log(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+            type Writer = Self;
+            fn make_writer(&self) -> Self {
+                self.clone()
+            }
+        }
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(log.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            crate::test::log_capture::keep_debug_enabled();
+            f()
+        });
+        String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Output that is not JSON stays out of the log lines at `info` and above.
+    #[test]
+    fn invalid_json_is_logged_at_debug_only() {
+        let mut endpoint = HttpOutputEndpoint::new(
+            "test_endpoint",
+            HttpOutputFormat::Json,
+            false,
+            CancellationToken::new(),
+            Arc::default(),
+        );
+        let log = capture_log(|| {
+            assert!(endpoint.push_buffer(b"[{\"secret\": 42").is_err());
+        });
+        let (debug, info): (Vec<&str>, Vec<&str>) = log
+            .lines()
+            .partition(|line| line.trim_start().starts_with("DEBUG"));
+        let info = info.join("\n");
+        assert!(info.contains("invalid JSON"), "{info}");
+        assert!(!info.contains("secret"), "{info}");
+        assert!(debug.join("\n").contains("secret"), "{log}");
     }
 }

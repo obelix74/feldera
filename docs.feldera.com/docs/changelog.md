@@ -49,6 +49,14 @@ Source edition can be found on github.
   that compares these columns with `datetime64[ns]` values needs the unit
   `us`.
 
+- Behavior change (logs, connectors): the log lines of the Delta Lake,
+  Iceberg, S3, HTTP output, Postgres and DynamoDB connectors at the `info`
+  level and above no longer show values of the data: timestamp bounds, data
+  file paths, query plans, rejected rows and keys. A Postgres error shows its
+  SQLSTATE code. The `debug` level has the detail, cut to 512 bytes. The
+  Delta Lake connector also no longer shows the credentials of its `uri` in
+  the log.
+
 ## v0.398.0
 
 - Behavior change (output connectors): when a pipeline with the

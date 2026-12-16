@@ -16,6 +16,7 @@ use feldera_iceberg::{
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
+use feldera_types::error::debug_detail;
 use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::iceberg::IcebergWriterConfig;
@@ -25,7 +26,7 @@ use std::sync::{Arc, Weak};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 
 /// Rows that each thread encodes at a time.
 const CHUNK_SIZE: usize = 100_000;
@@ -230,10 +231,16 @@ async fn open(
                 }
                 Err(SinkError::Transient(e)) if retries < max_retries => {
                     retries += 1;
+                    // The catalog can name the object it failed to read: `debug` only.
                     warn!(
                         "iceberg {endpoint_name}: error creating or opening Iceberg table '{}' \
-                         (attempt {retries}, retrying in {backoff:?}): {e:#}",
+                         (attempt {retries}, retrying in {backoff:?}); the error text is in the \
+                         log at the debug level",
                         config.table_name
+                    );
+                    debug!(
+                        "iceberg {endpoint_name}: {}",
+                        debug_detail(&format!("{e:#}"))
                     );
                     last_error = Some(e);
                     sleep(backoff).await;
@@ -317,8 +324,17 @@ impl Inner {
                         "{description} failed (attempt {retries}, retrying in {backoff:?}): {e:#}"
                     );
                     self.set_health(self.retry_health(&message));
-                    let message = self.redactor.redact(&message);
-                    warn!("iceberg {}: {message}", self.endpoint_name);
+                    // The error text can quote a data file path, so it goes to `debug`.
+                    warn!(
+                        "iceberg {}: {description} failed (attempt {retries}, retrying in \
+                         {backoff:?}); the error text is in the log at the debug level",
+                        self.endpoint_name
+                    );
+                    debug!(
+                        "iceberg {}: {}",
+                        self.endpoint_name,
+                        debug_detail(&self.redactor.redact(&message))
+                    );
                     sleep(backoff).await;
                     backoff = min(backoff * 2, MAX_BACKOFF);
                 }
@@ -390,10 +406,16 @@ impl Inner {
                     if self.config.max_retries.is_none_or(|max| rewrites < max) =>
                 {
                     rewrites += 1;
+                    // The conflict can name a data file, so the error text goes to `debug`.
                     warn!(
-                        "iceberg {}: {}. Writing the batch again.",
+                        "iceberg {}: the table changed during the commit (rewrite {rewrites}); \
+                         writing the batch again. The error text is in the log at the debug level",
                         self.endpoint_name,
-                        self.redactor.redact(&format!("{e:#}"))
+                    );
+                    debug!(
+                        "iceberg {}: {}",
+                        self.endpoint_name,
+                        debug_detail(&self.redactor.redact(&format!("{e:#}")))
                     );
                     earlier = Some(pending);
                 }
@@ -1743,5 +1765,78 @@ pub mod tests {
             .to_string();
         assert!(error.contains("unique key"), "{error}");
         IcebergOutputEndpoint::check_config("test_endpoint", &config, true, &redactor).unwrap();
+    }
+
+    /// The error text of a retry can quote a data file path, so it goes to `debug` only.
+    #[cfg(test)]
+    #[test]
+    fn a_retry_logs_the_error_text_at_debug_only() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+            type Writer = Self;
+            fn make_writer(&self) -> Self {
+                self.clone()
+            }
+        }
+
+        let warehouse = TOKIO.block_on(TestWarehouse::new());
+        let (endpoint, _) = endpoint_with(
+            &warehouse,
+            1,
+            false,
+            Some(1),
+            Faults::default(),
+            CancellationToken::new(),
+        );
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(log.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        crate::test::log_capture::keep_debug_enabled();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let mut calls = 0;
+        runtime
+            .block_on(
+                endpoint
+                    .inner
+                    .retry("writing Iceberg data files", async || {
+                        calls += 1;
+                        match calls {
+                            1 => Err(SinkError::Transient(anyhow!(
+                                "cannot write year=2026/customer=42/part-0.parquet"
+                            ))),
+                            _ => Ok(()),
+                        }
+                    }),
+            )
+            .unwrap();
+
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let (debug, info): (Vec<&str>, Vec<&str>) = text
+            .lines()
+            .partition(|line| line.trim_start().starts_with("DEBUG"));
+        let (info, debug) = (info.join("\n"), debug.join("\n"));
+        assert!(info.contains("writing Iceberg data files failed"), "{info}");
+        assert!(!info.contains("customer=42"), "{info}");
+        assert!(debug.contains("customer=42"), "{debug}");
     }
 }
