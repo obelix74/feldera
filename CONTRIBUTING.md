@@ -211,6 +211,9 @@ Here are some guidelines when contributing code that affects this database's sch
   new column to an existing table and fill that column for existing rows with the appropriate defaults.
 * If you add a new migration script `V{i}`, add tests for migrations from `V{i-1}` to `V{i}`. For example, add tests
   that invoke the pipeline manager APIs before and after the migration.
+* During an upgrade, the previous release runs on the new schema. Add a new column as `NULL` or with a `DEFAULT`.
+  Drop a column only in a release after the one that stopped using it. A rename, a type change, or a new `NOT NULL`
+  on an existing column also breaks the previous release. Keep migrations short, because their locks block requests.
 
 ## Logging
 
