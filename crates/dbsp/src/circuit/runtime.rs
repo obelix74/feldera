@@ -127,7 +127,39 @@ impl DetailedError for Error {
             Self::BootstrapCircuit(_) => Cow::from("BootstrapCircuit"),
         }
     }
+
+    /// A panic message can quote a value of a record, for example the string
+    /// that a SQL cast refused. The log gets the location and the stack trace
+    /// of a panic, without its message.
+    fn log_message(&self) -> String {
+        match self {
+            Self::WorkerPanic { panic_info } => {
+                let mut text = "One or more worker threads terminated unexpectedly\n".to_string();
+                for (worker, thread_type, worker_panic_info) in panic_info.iter() {
+                    text += &format!("{thread_type} worker thread {worker} panicked\n");
+                    text += &worker_panic_info.log_message();
+                }
+                text
+            }
+            Self::CheckpointPanic(_) => {
+                format!("Panic while writing checkpoint ({PANIC_MESSAGE_WITHHELD})")
+            }
+            Self::CheckpointParseError(_) => "Error parsing checkpoint: the error text can hold \
+                 pipeline data, so the log has it only at the debug level"
+                .to_string(),
+            Self::UnknownPersistentId(_)
+            | Self::DuplicatePersistentId { .. }
+            | Self::EmptyPersistentId { .. }
+            | Self::IncompatibleStorage
+            | Self::BootstrapCircuit(_)
+            | Self::Terminated => self.to_string(),
+        }
+    }
 }
+
+/// What a log line at the `info` level or above has in the place of a panic message.
+pub(crate) const PANIC_MESSAGE_WITHHELD: &str =
+    "the panic message can hold pipeline data, so the log has it only at the debug level";
 
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
@@ -287,6 +319,24 @@ impl Display for WorkerPanicInfo {
 }
 
 impl WorkerPanicInfo {
+    /// The text of [`Display`], with the summary of the panic message in the
+    /// place of the message: for a SQL runtime error, the SQL position and
+    /// the error without its values. A panic without a summary has no message.
+    fn log_message(&self) -> String {
+        let location = match &self.location {
+            Some(location) => location.to_string(),
+            None => "unknown".to_string(),
+        };
+        let message = match &self.summary {
+            Some(summary) => format!("panic message: {summary}"),
+            None => format!("panic message: {PANIC_MESSAGE_WITHHELD}"),
+        };
+        format!(
+            "{message}\npanic location: {location}\nstack trace:\n{}\n",
+            self.backtrace
+        )
+    }
+
     fn new(panic_info: &PanicHookInfo) -> Self {
         #[allow(clippy::manual_map)]
         let message = if let Some(v) = panic_info.payload().downcast_ref::<String>() {
@@ -3497,5 +3547,75 @@ pub(crate) mod tests {
             Err(error) => panic!("unexpected error {error}"),
             Ok(_) => panic!("runtime started although its exchange port is in use"),
         }
+    }
+}
+
+#[cfg(test)]
+mod log_message_test {
+    use super::{Error, PanicLocation, WorkerPanicInfo};
+    use feldera_buffer_cache::ThreadType;
+    use feldera_types::error::DetailedError;
+
+    /// A panic message can quote a value of a record. The log text of a
+    /// worker panic has the location and the stack trace, not the message.
+    #[test]
+    fn the_log_text_of_a_worker_panic_has_no_message() {
+        const RECORD: &str = "record-value-2136";
+        let panic_info = WorkerPanicInfo {
+            message: Some(format!("cannot cast '{RECORD}' to INT")),
+            summary: None,
+            location: Some(PanicLocation {
+                file: "src/casts.rs".to_string(),
+                line: 327,
+                col: 13,
+            }),
+            backtrace: "0: frame".to_string(),
+        };
+        let error = Error::WorkerPanic {
+            panic_info: vec![(1, ThreadType::Foreground, panic_info)],
+        };
+        assert!(error.to_string().contains(RECORD));
+        let text = error.log_message();
+        assert!(!text.contains(RECORD), "{text}");
+        assert!(text.contains("worker thread 1 panicked"), "{text}");
+        assert!(text.contains("src/casts.rs:327:13"), "{text}");
+        assert!(text.contains("0: frame"), "{text}");
+
+        let checkpoint = Error::CheckpointPanic(Some(format!("bad key {RECORD}")));
+        assert!(checkpoint.to_string().contains(RECORD));
+        assert!(!checkpoint.log_message().contains(RECORD));
+
+        // A panic with a summary (a SQL runtime error) has the summary,
+        // with its SQL position.
+        let with_summary = Error::WorkerPanic {
+            panic_info: vec![(
+                0,
+                ThreadType::Foreground,
+                WorkerPanicInfo {
+                    message: Some(format!("line 3 column 12: cannot cast '{RECORD}' to INT")),
+                    summary: Some("line 3 column 12: cannot cast <value> to INT".to_string()),
+                    location: None,
+                    backtrace: String::new(),
+                },
+            )],
+        };
+        let text = with_summary.log_message();
+        assert!(!text.contains(RECORD), "{text}");
+        assert!(
+            text.contains("line 3 column 12: cannot cast <value> to INT"),
+            "{text}"
+        );
+
+        // An error without a panic message keeps its text.
+        assert_eq!(
+            Error::Terminated.log_message(),
+            Error::Terminated.to_string()
+        );
+
+        // The engine error gives the same text to the controller.
+        let engine = crate::Error::Runtime(error);
+        let text = feldera_types::error::EngineError::log_message(&engine);
+        assert!(!text.contains(RECORD), "{text}");
+        assert!(text.contains("src/casts.rs:327:13"), "{text}");
     }
 }

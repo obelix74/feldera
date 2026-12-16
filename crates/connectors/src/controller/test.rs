@@ -15331,6 +15331,100 @@ pub fn postprocessor(engine: &dyn PipelineTestEngine) {
     controller.stop().unwrap();
 }
 
+/// A postprocessor sees the encoded records, so the log text of its error
+/// leaves out the error text, also on a transport whose errors can go to the
+/// log (here `null_output`).
+#[engine_test]
+pub fn a_postprocessor_error_is_not_in_the_log(engine: &dyn PipelineTestEngine) {
+    use anyhow::Result as AnyResult;
+    use feldera_adapterlib::errors::controller::ControllerError;
+    use feldera_adapterlib::postprocess::{
+        Postprocessor, PostprocessorCreateError, PostprocessorFactory,
+    };
+    use feldera_types::error::DetailedError;
+    use feldera_types::postprocess::PostprocessorConfig;
+
+    struct Rejecting;
+    impl Postprocessor for Rejecting {
+        fn push_buffer(&mut self, buffer: &[u8]) -> AnyResult<Vec<u8>> {
+            Err(anyhow!("rejected {}", String::from_utf8_lossy(buffer)))
+        }
+        fn fork(&self) -> Box<dyn Postprocessor> {
+            Box::new(Rejecting)
+        }
+    }
+    struct RejectingFactory;
+    impl PostprocessorFactory for RejectingFactory {
+        fn create(
+            &self,
+            _config: &PostprocessorConfig,
+        ) -> Result<Box<dyn Postprocessor>, PostprocessorCreateError> {
+            Ok(Box::new(Rejecting))
+        }
+    }
+
+    init_test_logger();
+    let temp_input_file = NamedTempFile::new().unwrap();
+    temp_input_file
+        .as_file()
+        .write_all(br#"[{"id": 1, "b": true, "s": "canary-post-2136"}]"#)
+        .unwrap();
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test_rejecting_postprocessor",
+        "workers": 1,
+        "inputs": {
+            "test_input1": {
+                "stream": "test_input1",
+                "transport": {
+                    "name": "file_input",
+                    "config": { "path": temp_input_file.path(), "follow": false }
+                },
+                "format": { "name": "json", "config": { "array": true, "update_format": "raw" } }
+            }
+        },
+        "outputs": {
+            "test_output1": {
+                "stream": "test_output1",
+                "transport": { "name": "null_output" },
+                "format": { "name": "csv", "config": {} },
+                "postprocessor": [{ "name": "rejecting", "config": {} }]
+            }
+        }
+    }))
+    .unwrap();
+
+    let errors: Arc<Mutex<Vec<Arc<ControllerError>>>> = Arc::default();
+    let controller = engine
+        .controller_with_options(
+            &identity(&[None]),
+            &config,
+            ControllerOptions {
+                setup: Some(Box::new(|catalog| {
+                    catalog
+                        .postprocessor_registry()
+                        .lock()
+                        .unwrap()
+                        .register("rejecting", Box::new(RejectingFactory));
+                })),
+                ..ControllerOptions::default()
+            },
+            Box::new({
+                let errors = errors.clone();
+                move |e, _| errors.lock().unwrap().push(e)
+            }),
+        )
+        .unwrap();
+    controller.start();
+    wait(|| !errors.lock().unwrap().is_empty(), default_timeout_ms()).unwrap();
+    controller.stop().unwrap();
+
+    let errors = errors.lock().unwrap();
+    let error = &errors[0];
+    assert!(error.to_string().contains("canary-post-2136"), "{error}");
+    let log = error.log_message();
+    assert!(!log.contains("canary-post-2136"), "{log}");
+}
+
 /// Verify that the encryption postprocessor encrypts output and the file
 /// cannot be parsed as plain JSON.  Decrypt the raw file bytes and confirm
 /// that the decrypted payload matches what the pipeline produced.
@@ -18482,4 +18576,162 @@ mod step_output_tests {
             );
         }
     }
+}
+
+/// The canary of the rule "no pipeline data in a log line at the `info` level
+/// and above". A real pipeline reads input records whose values are markers,
+/// through the real JSON and CSV parsers. Each error that the controller
+/// reports also goes through the log functions of the server. No marker may
+/// reach a log line at the `info` level and above, from any thread. The
+/// status of the connector (the API) still has them, and the `debug` level
+/// has only the start of each text: a marker after byte 512 of a text is
+/// in no line.
+///
+/// The case runs again in a process of its own, whose global log writer is
+/// set before the pipeline starts, so that the log of each thread (workers,
+/// connectors, controller) is in the check.
+///
+/// A new error path that puts a value of a record in its log text fails here
+/// only if this test feeds it: add the input that reaches it.
+#[engine_test]
+pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
+    use crate::server::error::{ErrorResponse, PipelineError};
+    use crate::server::log_controller_error;
+    use std::sync::Mutex as StdMutex;
+
+    // Each bad record holds a marker: a wrong type, a JSON fragment that does
+    // not parse, and a CSV field that is not a number. The long value has a
+    // marker at its start and one after byte 512.
+    const MARKERS: [&str; 5] = [
+        "canary-type-2136",
+        "canary-json-2136",
+        "canary-csv-2136",
+        "canary-head-2136",
+        "canary-tail-2136",
+    ];
+    const TAIL: &str = MARKERS[4];
+    const CHILD: &str = "FELDERA_CANARY_LOG_CHILD";
+
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(
+                "FELDERA_ENGINE_TEST_CASE",
+                "controller::test::no_record_value_in_the_log",
+            )
+            .env(CHILD, "1")
+            .env_remove("RUST_LOG")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}\n{log}");
+
+        // A line without a level continues the line before it.
+        let mut level = "";
+        let mut debug_markers = 0;
+        for line in log.lines() {
+            if let Some(first) = line.split_whitespace().next()
+                && ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&first)
+            {
+                level = first;
+            }
+            for marker in MARKERS {
+                if line.contains(marker) {
+                    assert!(
+                        level == "DEBUG" || level == "TRACE",
+                        "{marker} is in a log line at {level}: {line}"
+                    );
+                    assert_ne!(marker, TAIL, "a debug line is not cut: {line}");
+                    debug_markers += 1;
+                }
+            }
+            assert!(line.len() < 2048, "{line}");
+        }
+        assert!(log.contains("test_input1.json"), "{log}");
+        assert!(debug_markers > 0, "the debug level has no detail: {log}");
+        for marker in MARKERS {
+            assert!(!stderr.contains(marker), "{marker} is in stderr: {stderr}");
+        }
+        return;
+    }
+
+    // The child: a global log writer for all threads, at the `debug` level.
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::io::stdout)
+        .init();
+
+    let long_value = format!("{}{}{TAIL}", MARKERS[3], "x".repeat(600));
+    let json_input = NamedTempFile::new().unwrap();
+    json_input
+        .as_file()
+        .write_all(
+            format!(
+                "{{\"id\": 1, \"b\": true, \"s\": \"ok\"}}\n\
+                 {{\"id\": \"{}\", \"b\": true, \"s\": \"x\"}}\n\
+                 {{\"id\": 2, \"b\": {}}}\n\
+                 {{\"id\": \"{long_value}\", \"b\": true, \"s\": \"x\"}}\n",
+                MARKERS[0], MARKERS[1]
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let csv_input = NamedTempFile::new().unwrap();
+    csv_input
+        .as_file()
+        .write_all(format!("3,true,,ok\n{},true,,x\n", MARKERS[2]).as_bytes())
+        .unwrap();
+
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 1,
+        "inputs": {
+            "test_input1.json": {
+                "stream": "test_input1",
+                "transport": {"name": "file_input", "config": {"path": json_input.path()}},
+                "format": {"name": "json", "config": {"update_format": "raw"}}
+            },
+            "test_input1.csv": {
+                "stream": "test_input1",
+                "transport": {"name": "file_input", "config": {"path": csv_input.path()}},
+                "format": {"name": "csv", "config": {}}
+            }
+        }
+    }))
+    .unwrap();
+
+    let errors = Arc::new(StdMutex::new(Vec::<Arc<ControllerError>>::new()));
+    let errors_clone = errors.clone();
+    let controller = engine
+        .controller(
+            &identity(&[None]),
+            &config,
+            Box::new(move |e, _| {
+                // As the server does with each error of the controller.
+                log_controller_error(&e);
+                ErrorResponse::from_error(&PipelineError::from(e.clone()));
+                errors_clone.lock().unwrap().push(e);
+            }),
+        )
+        .unwrap();
+    controller.start();
+    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+
+    // The API has each marker, also the one after byte 512.
+    let mut status = String::new();
+    for endpoint in ["test_input1.json", "test_input1.csv"] {
+        let endpoint = controller.input_endpoint_status(endpoint).unwrap();
+        status += &serde_json::to_string(&endpoint).unwrap();
+    }
+    for marker in MARKERS {
+        assert!(
+            status.contains(marker),
+            "{marker} is not in the status: {status}"
+        );
+    }
+    assert!(errors.lock().unwrap().len() >= 3);
+    controller.stop().unwrap();
 }

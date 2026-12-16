@@ -881,6 +881,32 @@ impl Display for ParseError {
 impl StdError for ParseError {}
 
 impl ParseError {
+    /// The text of the error for a log line at the `info` level or above: the
+    /// number of the event, and the suggestion if it is a fixed text.
+    ///
+    /// | Part of the error | In the log text | Reason |
+    /// |---|---|---|
+    /// | Description | no | It comes from a parser and can quote a value |
+    /// | Invalid bytes or text | no | It is the input |
+    /// | Field | no | It is read from the text of the parser, which can repeat a key of the input |
+    /// | Suggestion | only a `&'static str` | A text that the code builds can quote the input |
+    ///
+    /// ```text
+    /// Parse error (event #3): the error text can hold pipeline data, ...
+    /// ```
+    pub fn log_message(&self) -> String {
+        let event = self
+            .0
+            .event_number
+            .map(|n| format!(" (event #{n})"))
+            .unwrap_or_default();
+        let suggestion = match &self.0.suggestion {
+            Some(Cow::Borrowed(suggestion)) => format!(". {suggestion}"),
+            _ => String::new(),
+        };
+        format!("Parse error{event}: {DATA_WITHHELD}{suggestion}")
+    }
+
     pub fn new(
         description: String,
         event_number: Option<u64>,
@@ -975,6 +1001,11 @@ impl ParseError {
         self.0.get_error_tag()
     }
 }
+
+/// What a log line at the `info` level or above has in the place of a text
+/// that can hold pipeline data.
+pub const DATA_WITHHELD: &str =
+    "the error text can hold pipeline data, so the log has it only at the debug level";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ParseErrorInner {
