@@ -431,9 +431,13 @@ impl DynamoDBWorker {
                             Some("dynamodb_uniqueness_violation"),
                         );
                     } else {
-                        warn!(
-                            endpoint = %self.endpoint_name,
-                            "dynamodb: skipping non-unique output key: {}", self.redactor.redact(&format!("{e:#}"))
+                        feldera_types::log_user_data!(
+                            tracing::Level::WARN,
+                            format_args!(
+                                "Duplicate key on output endpoint '{}'",
+                                self.endpoint_name
+                            ),
+                            self.redactor.redact(&format!("{e:#}"))
                         );
                     }
                     None

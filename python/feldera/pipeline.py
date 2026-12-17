@@ -2384,9 +2384,15 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
             The dataflow graph is a separate item, controlled by
             ``dataflow_graph``.
         :param no_user_data: Replace connector error messages that can quote data
-            records with a fixed text, and leave out the log. Other files can still
-            contain records. Raises FelderaError if the instance does not support
-            the option.
+            records with a fixed text. The manager removes the log lines that the
+            pipeline marks as user data. These lines contain details of connector
+            parse errors and encode errors. For a runtime older than 0.399.0 or a
+            runtime without known support, the manager removes all pipeline lines and
+            keeps the manager lines. The pipeline does not mark SQL runtime errors,
+            output of user-defined functions, debug log lines that quote rows, or
+            messages from third-party libraries. These lines can still contain data
+            records. Other files can still contain records. Raises FelderaError if
+            the instance does not support the option.
         :param system_config: Whether to collect system configuration data (default: True)
         :param dataflow_graph: Whether to collect dataflow graph (default: True)
         :param pipeline_events: Whether to collect pipeline monitor events (default: True)

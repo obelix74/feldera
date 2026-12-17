@@ -10,6 +10,10 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- A connector parse error or encode error now produces two pipeline log lines.
+  The first line gives the kind of error and the endpoint name. The second line
+  has the target `feldera_user_data` and gives the full error on one line.
+
 - Output connectors: a pipeline that stops while a checkpoint waits for an
   output connector no longer completes that checkpoint if the stop cuts the
   output short. Before, an output connector that gave up a write because of
@@ -47,7 +51,11 @@ Source edition can be found on github.
   that quotes a record. It removes the `record` field from each error whose
   message it replaces. Other transport errors, fatal errors, and health
   descriptions keep their text. They can contain values that an external system
-  reports, such as a database error. The option leaves out the log. The manifests
+  reports, such as a database error. In `logs.txt`, the option removes the
+  lines with the target `feldera_user_data`. For a pipeline whose runtime is
+  older than v0.399.0, it removes all lines of the pipeline and keeps the lines
+  of the manager. The logs endpoint has the same filter for a snapshot
+  (`follow=false&no_user_data=true`). The manifests
   keep only the HTTP status of a failed step. The option applies to the data
   that this download collects and the data that the manager collected earlier.
   An older Feldera instance ignores the option. `fda` and the Python SDK then

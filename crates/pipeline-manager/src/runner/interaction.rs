@@ -635,6 +635,15 @@ impl RunnerInteraction {
                 },
             })?;
 
+        if mode == FollowMode::SnapshotNoUserData
+            && response.status().is_success()
+            && response
+                .headers()
+                .get(feldera_types::constants::NO_USER_DATA_HEADER)
+                .is_none_or(|value| value != "true")
+        {
+            return Err(RunnerError::RunnerInteractionLogFilterUnsupported.into());
+        }
         Ok(response)
     }
 

@@ -38,5 +38,8 @@ pub const CREATE_FILE_EXTENSION: &str = ".feldera";
 /// File that marks the activation of a pipeline.
 pub const ACTIVATION_MARKER_FILE: &str = "activated.feldera";
 
-/// Header that confirms the manager applied `no_user_data` to a support bundle.
+/// Header that confirms the manager applied `no_user_data`.
 pub const NO_USER_DATA_HEADER: &str = "feldera-no-user-data";
+
+/// Log target for a message that can quote a data record.
+pub const USER_DATA_LOG_TARGET: &str = "feldera_user_data";

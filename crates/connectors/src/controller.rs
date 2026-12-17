@@ -11376,7 +11376,13 @@ impl ControllerInner {
             // stop of a busy sink.  A genuine error that arrives in the same
             // window is lost, which costs nothing on the way down.
             if controller.shutdown_token().is_cancelled() {
-                debug!("{endpoint_name}: encoder gave up on the shutdown: {e}");
+                feldera_types::log_user_data!(
+                    tracing::Level::DEBUG,
+                    format_args!(
+                        "Encode error on output endpoint '{endpoint_name}' during shutdown"
+                    ),
+                    e
+                );
             } else {
                 controller.encode_error(endpoint_id, endpoint_name, e, Some("encoder_error"));
             }

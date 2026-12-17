@@ -18,6 +18,7 @@ pub enum ApiError {
     InvalidChecksumParam { value: String, error: String },
     InvalidVersionParam { value: String, error: String },
     InvalidLogCursorParam { value: String, error: String },
+    InvalidLogQuery { error: String },
     UnsupportedPipelineAction { action: String, reason: String },
     InvalidBootstrapConfig { reason: String },
     InvalidConnectorAction { action: String },
@@ -47,6 +48,7 @@ impl DetailedError for ApiError {
             Self::InvalidUuidParam { .. } => Cow::from("InvalidUuidParam"),
             Self::InvalidChecksumParam { .. } => Cow::from("InvalidChecksumParam"),
             Self::InvalidVersionParam { .. } => Cow::from("InvalidVersionParam"),
+            Self::InvalidLogQuery { .. } => Cow::from("InvalidLogQuery"),
             Self::InvalidLogCursorParam { .. } => Cow::from("InvalidLogCursorParam"),
             Self::UnsupportedPipelineAction { .. } => Cow::from("UnsupportedPipelineAction"),
             Self::InvalidBootstrapConfig { .. } => Cow::from("InvalidBootstrapConfig"),
@@ -89,6 +91,7 @@ impl Display for ApiError {
             Self::InvalidVersionParam { value, error } => {
                 write!(f, "Invalid version string '{value}': {error}")
             }
+            Self::InvalidLogQuery { error } => f.write_str(error),
             Self::InvalidLogCursorParam { value, error } => {
                 write!(f, "Invalid log cursor '{value}': {error}")
             }
@@ -197,7 +200,9 @@ impl ResponseError for ApiError {
             Self::InvalidUuidParam { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidChecksumParam { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidVersionParam { .. } => StatusCode::BAD_REQUEST,
-            Self::InvalidLogCursorParam { .. } => StatusCode::BAD_REQUEST,
+            Self::InvalidLogQuery { .. } | Self::InvalidLogCursorParam { .. } => {
+                StatusCode::BAD_REQUEST
+            }
             Self::UnsupportedPipelineAction { .. } => StatusCode::METHOD_NOT_ALLOWED,
             Self::InvalidBootstrapConfig { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidConnectorAction { .. } => StatusCode::BAD_REQUEST,

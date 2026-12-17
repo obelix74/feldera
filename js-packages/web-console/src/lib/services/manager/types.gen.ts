@@ -9401,13 +9401,17 @@ export type GetPipelineLogsData = {
      * Set to `false` to end the response after the retained buffer instead of streaming new lines. Default: `true`. Cannot be combined with `cursor`.
      */
     follow?: boolean | null
+    /**
+     * Set to true to remove log lines that the pipeline marks as user data. Use `follow=false` for this snapshot. For a runtime without known support, the snapshot contains only manager lines. The default is false.
+     */
+    no_user_data?: boolean | null
   }
   url: '/v0/pipelines/{pipeline_name}/logs'
 }
 
 export type GetPipelineLogsErrors = {
   /**
-   * Cursor is malformed, or is combined with `follow=false`
+   * Invalid log query. Check the cursor and snapshot options.
    */
   400: ErrorResponse
   /**
@@ -10064,8 +10068,16 @@ export type GetPipelineSupportBundleData = {
      * descriptions keep their text. They can contain values that an external
      * system reports, such as a database error.
      *
-     * The manager leaves out `logs.txt`. The manifests keep only the HTTP
-     * status of a failed step. Other files can still contain records. The
+     * The manager removes the log lines that the pipeline marks as user data.
+     * These lines contain details of connector parse errors and encode errors.
+     * For a runtime older than 0.399.0 or a runtime without known support, the
+     * manager removes all pipeline lines and keeps the manager lines. The
+     * pipeline does not mark SQL runtime errors, output of user-defined
+     * functions, debug log lines that quote rows, or messages from third-party
+     * libraries. These lines can still contain data records.
+     *
+     * The manifests keep only the HTTP status of a failed step.
+     * Other files can still contain records. The
      * option applies to the data that this download collects and the data that
      * the manager collected earlier. The default is false.
      *

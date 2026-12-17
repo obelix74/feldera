@@ -131,10 +131,23 @@ def test_support_bundle_no_user_data(pipeline_name):
             poll_interval_s=1.0,
         )
 
+        wait_for_condition(
+            "the pipeline log contains the bad value",
+            lambda: any(bad_value in line for line in pipeline.logs(follow=False)),
+            timeout_s=60.0,
+            poll_interval_s=1.0,
+        )
+        with zipfile.ZipFile(io.BytesIO(pipeline.support_bundle(limit=1))) as archive:
+            (logs_path,) = [
+                name for name in archive.namelist() if name.endswith("/logs.txt")
+            ]
+            assert bad_value.encode() in archive.read(logs_path)
+
         bundle = pipeline.support_bundle(no_user_data=True, limit=1)
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
             names = archive.namelist()
-            assert not any(name.endswith("/logs.txt") for name in names)
+            (logs_path,) = [name for name in names if name.endswith("/logs.txt")]
+            assert b"parse error on input endpoint" in archive.read(logs_path)
             (stats_path,) = [name for name in names if name.endswith("/stats.json")]
             stats_bytes = archive.read(stats_path)
             for name in names:

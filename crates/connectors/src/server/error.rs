@@ -110,6 +110,11 @@ impl ErrorResponse {
     {
         let result = Self::from_error_nolog(error);
 
+        if let Some(summary) = error.user_data_summary() {
+            feldera_types::log_user_data!(Level::ERROR, summary, result.message);
+            return result;
+        }
+
         dyn_event!(
             error.log_level(),
             "[HTTP error response] {}: {}",
@@ -315,6 +320,18 @@ impl Display for PipelineError {
 }
 
 impl DetailedError for PipelineError {
+    fn user_data_summary(&self) -> Option<String> {
+        match self {
+            Self::ParseErrors { num_errors, .. } => {
+                Some(format!("HTTP input reported {num_errors} parse errors"))
+            }
+            Self::ControllerError { error } | Self::InitializationError { error } => {
+                error.user_data_summary()
+            }
+            _ => None,
+        }
+    }
+
     fn error_code(&self) -> Cow<'static, str> {
         match self {
             Self::Initializing => Cow::from("Initializing"),

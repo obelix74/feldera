@@ -1073,6 +1073,18 @@ where
 }
 
 impl DetailedError for ControllerError {
+    fn user_data_summary(&self) -> Option<String> {
+        match self {
+            Self::ParseError { endpoint_name, .. } => {
+                Some(format!("parse error on input endpoint '{endpoint_name}'"))
+            }
+            Self::EncodeError { endpoint_name, .. } => {
+                Some(format!("encode error on output endpoint '{endpoint_name}'"))
+            }
+            _ => None,
+        }
+    }
+
     // TODO: attempts to cast `AnyError` to `DetailedError`.
     fn error_code(&self) -> Cow<'static, str> {
         match self {

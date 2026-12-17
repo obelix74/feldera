@@ -1036,7 +1036,15 @@ pub enum PipelineAction {
         /// Remove the program source code from the pipeline configuration.
         #[arg(long)]
         no_source_code: bool,
-        /// Replace connector error messages that can quote data records with a fixed text, and leave out the log.
+        /// Replace connector error messages that can quote data records with a fixed text.
+        ///
+        /// The manager removes the log lines that the pipeline marks as user data. These
+        /// lines contain details of connector parse errors and encode errors. For a runtime
+        /// older than 0.399.0 or a runtime without known support, the manager removes all
+        /// pipeline lines and keeps the manager lines. The pipeline does not mark SQL
+        /// runtime errors, output of user-defined functions, debug log lines that quote
+        /// rows, or messages from third-party libraries. These lines can still contain data
+        /// records.
         #[arg(long)]
         no_user_data: bool,
         /// Skip system configuration collection.

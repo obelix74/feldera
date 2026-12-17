@@ -72,11 +72,13 @@ use feldera_types::completion_token::{
 use feldera_types::config::{
     DynamicConfig, PipelineIdentity, SyncConfig, ignored::ignored_settings,
 };
+use feldera_types::constants::USER_DATA_LOG_TARGET;
 use feldera_types::coordination::{
     AdHocScan, CheckpointOutputAssignment, CheckpointOutputAssignmentQuery, CoordinationActivate,
     CoordinationCapabilities, CoordinationStatus, CoordinationStatusQuery, DistributableOutput,
     InputChoices, Labels, OutputPartReport, RestartArgs, Step, StepRequest,
 };
+use feldera_types::error::DetailedError;
 use feldera_types::format::json::JsonEncoderConfig;
 use feldera_types::pipeline_diff::PipelineDiff;
 use feldera_types::query_params::{
@@ -887,12 +889,24 @@ struct SecretLineRedactor;
 
 impl LineRedactor for SecretLineRedactor {
     fn redact<'a>(&self, line: &'a [u8]) -> Cow<'a, [u8]> {
-        secret_redactor().redact_bytes(line)
+        let redacted = secret_redactor().redact_bytes(line);
+        // Keep the public marker if a secret matches the log target.
+        if let Cow::Owned(bytes) = &redacted
+            && String::from_utf8_lossy(line).contains(USER_DATA_LOG_TARGET)
+            && !String::from_utf8_lossy(bytes).contains(USER_DATA_LOG_TARGET)
+        {
+            return Cow::Owned([USER_DATA_LOG_TARGET.as_bytes(), b" ", bytes].concat());
+        }
+        redacted
     }
 
     /// The registry does nothing when no secret is registered.
     fn redact_json(&self, value: &mut serde_json::Value) {
-        secret_redactor().redact_json(value)
+        let marked = value["target"] == USER_DATA_LOG_TARGET;
+        secret_redactor().redact_json(value);
+        if marked {
+            value["target"] = USER_DATA_LOG_TARGET.into();
+        }
     }
 }
 
@@ -1176,7 +1190,11 @@ pub fn run_server(
         system_runner.runtime(),
     )
     .unwrap_or_else(|error| {
-        error!("Initialization failed: {error}");
+        if let Some(summary) = error.user_data_summary() {
+            feldera_types::log_user_data!(Level::ERROR, summary, error);
+        } else {
+            error!("Initialization failed: {error}");
+        }
         WebData::new(ServerState::for_error(
             error,
             args.deployment_id,
@@ -1518,7 +1536,11 @@ fn bootstrap(
     do_bootstrap(builder, circuit_factory, &state).unwrap_or_else(|e| {
         // Store error in `state.phase`, so that it can be
         // reported by the server.
-        error!("Error initializing the pipeline: {e}.");
+        if let Some(summary) = e.user_data_summary() {
+            feldera_types::log_user_data!(Level::ERROR, summary, e);
+        } else {
+            error!("Error initializing the pipeline: {e}.");
+        }
         state.set_phase(PipelinePhase::InitializationError(Arc::new(e)));
     })
 }
@@ -1531,6 +1553,19 @@ fn is_fatal_controller_error(error: &ControllerError) -> bool {
             | ControllerError::DbspPanic
             | ControllerError::ControllerPanic
     )
+}
+
+fn log_controller_error(error: &ControllerError, replaced: bool) {
+    match (error.user_data_summary(), replaced) {
+        (Some(summary), false) => feldera_types::log_user_data!(Level::ERROR, summary, error),
+        (Some(summary), true) => feldera_types::log_user_data!(
+            Level::INFO,
+            format_args!("Ignoring an error from a replaced program: {summary}"),
+            error
+        ),
+        (None, false) => error!("{error}"),
+        (None, true) => info!("Ignoring an error from a replaced program: {error}"),
+    }
 }
 
 /// Handle errors from the controller.
@@ -1547,7 +1582,7 @@ fn error_handler(
         None => {
             // if we fail to upgrade state,
             // log the error anyways without checking for rate limiter
-            error!("{error}");
+            log_controller_error(&error, false);
             return;
         }
         Some(state) => state,
@@ -1555,7 +1590,7 @@ fn error_handler(
     // Keeps a replaced program's errors out of the log; `fail` makes the
     // decision that counts, under the lock a program load also holds.
     if state.program_generation() != generation {
-        info!("Ignoring an error from a replaced program: {error}");
+        log_controller_error(&error, true);
         return;
     }
 
@@ -1578,7 +1613,7 @@ fn error_handler(
     });
 
     if should_log {
-        error!("{error}");
+        log_controller_error(&error, false);
     }
 
     if is_fatal_controller_error(&error)
@@ -6460,6 +6495,69 @@ mod test_status {
     impl SharedBuffer {
         fn contents(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[test]
+    fn parse_error_puts_the_record_on_one_marked_line() {
+        let log = SharedBuffer::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let description = r#"invalid type: string "CUSTOMER-42", expected i32"#;
+        let error = crate::ControllerError::parse_error(
+            "orders",
+            crate::ParseError::text_envelope_error(
+                description.into(),
+                "first\\row\r\nsecond",
+                None,
+            ),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            super::error_handler(&std::sync::Weak::new(), 0, Arc::new(error), None)
+        });
+        let output = log.contents();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 2, "{output}");
+        assert!(lines[0].ends_with(
+            "parse error on input endpoint 'orders'. See the next log line for details."
+        ));
+        assert!(!lines[0].contains("CUSTOMER-42") && !lines[0].contains("first"));
+        assert!(lines[1].contains("feldera_user_data:"));
+        assert!(lines[1].contains(description));
+        assert!(lines[1].contains(r"first\\row\r\nsecond"));
+    }
+
+    #[test]
+    fn http_error_responses_mark_the_details_of_record_errors() {
+        let log = SharedBuffer::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let record = "CUSTOMER-42\nsecond row";
+        tracing::subscriber::with_default(subscriber, || {
+            let error =
+                crate::ParseError::text_envelope_error("invalid input".into(), record, None);
+            let ingress = super::PipelineError::parse_errors(1, [&error]);
+            let response = super::error::ErrorResponse::from_error(&ingress);
+            assert!(response.message.contains(record));
+
+            let encoder =
+                crate::ControllerError::encode_error("orders", anyhow::anyhow!("{record}"));
+            let response = feldera_types::error::ErrorResponse::from_error(&encoder);
+            assert!(response.message.contains(record));
+        });
+        let output = log.contents();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 4, "{output}");
+        for [summary, detail] in lines.as_chunks::<2>().0 {
+            assert!(!summary.contains("CUSTOMER-42"));
+            assert!(detail.contains("feldera_user_data:"));
+            assert!(detail.contains(r"CUSTOMER-42\nsecond row"));
         }
     }
 

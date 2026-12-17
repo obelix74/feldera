@@ -33,10 +33,38 @@ pub trait DetailedError: StdError + Serialize {
     /// Identifying name of the error.
     fn error_code(&self) -> Cow<'static, str>;
 
+    /// Return a summary when the error can quote a data record.
+    fn user_data_summary(&self) -> Option<String> {
+        None
+    }
+
     /// The level to log the error at.
     fn log_level(&self) -> Level {
         Level::ERROR
     }
+}
+
+/// Log a summary and put the full error on one marked line.
+#[macro_export]
+macro_rules! log_user_data {
+    ($level:expr, $summary:expr, $details:expr) => {{
+        tracing::event!($level, "{}. See the next log line for details.", $summary);
+        tracing::event!(
+            target: $crate::constants::USER_DATA_LOG_TARGET,
+            $level,
+            "{}",
+            $crate::error::user_data_log_line(&$details.to_string())
+        );
+    }};
+}
+
+/// Remove secrets before escaping the line breaks in the error.
+pub fn user_data_log_line(message: &str) -> String {
+    secret_redactor()
+        .redact(message)
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// An error from the engine that runs a pipeline's circuit, where the engine's own error type
@@ -75,6 +103,15 @@ impl ErrorResponse {
     {
         // Transform the error into a response
         let response = Self::from_error_nolog(error);
+
+        if let Some(summary) = error.user_data_summary() {
+            if error.status_code().is_client_error() {
+                crate::log_user_data!(Level::INFO, summary, response.message);
+            } else {
+                crate::log_user_data!(Level::ERROR, summary, response.message);
+            }
+            return response;
+        }
 
         // Log based on the status code
         if error.status_code().is_success() {
