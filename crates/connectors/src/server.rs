@@ -6531,6 +6531,37 @@ mod test_status {
     }
 
     #[test]
+    fn output_error_with_a_record_puts_it_on_a_marked_line() {
+        let log = SharedBuffer::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let record = feldera_adapterlib::format::RecordError::new(
+            "cannot insert 1 record(s)",
+            r#"{"id": "CUSTOMER-42"}"#,
+            Some(anyhow::anyhow!("duplicate key")),
+        );
+        let error = crate::ControllerError::output_transport_error(
+            "pg_out",
+            false,
+            anyhow::Error::new(record).context("while writing"),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            super::error_handler(&std::sync::Weak::new(), 0, Arc::new(error), None)
+        });
+        let output = log.contents();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 2, "{output}");
+        assert!(lines[0].ends_with(
+            "transport error on output endpoint 'pg_out'. See the next log line for details."
+        ));
+        assert!(!lines[0].contains("CUSTOMER-42"));
+        assert!(lines[1].contains("feldera_user_data:"), "{output}");
+    }
+
+    #[test]
     fn http_error_responses_mark_the_details_of_record_errors() {
         let log = SharedBuffer::default();
         let writer = log.clone();

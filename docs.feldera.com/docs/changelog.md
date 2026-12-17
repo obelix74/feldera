@@ -14,6 +14,15 @@ Source edition can be found on github.
   The first line gives the kind of error and the endpoint name. The second line
   has the target `feldera_user_data` and gives the full error on one line.
 
+- Output connector status now includes a `record` field when an error quotes
+  rows from a failed Postgres statement, an oversized CSV or JSON record,
+  a JSON record with a very large weight, or a duplicate index key and its
+  updates. The static Avro encoder also marks out-of-range numbers and
+  non-string map keys that it quotes. A support bundle with `no_user_data`
+  replaces the whole message in `stats.json` and removes the `record` field.
+  The pipeline log writes these errors like a parse error: one line with no
+  data and one line with the target `feldera_user_data`.
+
 - Output connectors: a pipeline that stops while a checkpoint waits for an
   output connector no longer completes that checkpoint if the stop cuts the
   output short. Before, an output connector that gave up a write because of

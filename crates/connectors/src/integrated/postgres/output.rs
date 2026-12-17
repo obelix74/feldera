@@ -26,10 +26,11 @@ use crate::{
 use anyhow::{Context, Result as AnyResult, anyhow, bail};
 use crossbeam::channel::{RecvTimeoutError, SendTimeoutError};
 use feldera_adapterlib::catalog::SerKeyRange;
-use feldera_adapterlib::format::MAX_RECORD_LEN_IN_ERRMSG;
+use feldera_adapterlib::format::{MAX_RECORD_LEN_IN_ERRMSG, RecordError};
 use feldera_adapterlib::transport::{
     CommandHandler, OutputBatchType, OutputEndpointCallbacks, Step,
 };
+use feldera_adapterlib::utils::truncate_with_ellipsis;
 use feldera_types::{
     adapter_stats::ConnectorHealth,
     format::json::JsonFlavor,
@@ -148,7 +149,7 @@ impl EndpointHealth {
     /// A worker could not write and tries again.
     fn failure(&mut self, worker: usize, error: &anyhow::Error) {
         let text =
-            format!("worker-thread-{worker} cannot write to PostgreSQL and tries again: {error}");
+            format!("worker-thread-{worker} cannot write to PostgreSQL and tries again: {error:#}");
         self.failures.retain(|(idx, _)| *idx != worker);
         self.set(ConnectorHealth::unhealthy(&text));
         self.failures.push((worker, text));
@@ -265,6 +266,27 @@ struct ReconnectError {
     /// A failure to log in has no session that can stay open, whatever the
     /// severity of the error.
     prepare: bool,
+}
+
+fn statement_error(
+    name: &str,
+    num_records: usize,
+    payload: &str,
+    source: anyhow::Error,
+) -> RecordError {
+    // Reserve room for the description and the server detail.
+    const HEADROOM: usize = 512;
+    let budget = MAX_CONNECTOR_ERROR_LEN
+        .saturating_sub(format!("{source:#}").len() + HEADROOM)
+        .min(MAX_RECORD_LEN_IN_ERRMSG);
+    RecordError::new(
+        format!(
+            "while executing {name} statement for {num_records} record(s) ({} bytes)",
+            payload.len()
+        ),
+        &truncate_with_ellipsis(payload, budget),
+        Some(source),
+    )
 }
 
 /// A single postgres worker that owns a connection and runs on a dedicated thread.
@@ -457,7 +479,7 @@ impl PostgresWorker {
             return;
         }
 
-        let Err(e) = self.exec_statement_inner(stmt, &mut value, name, num_records) else {
+        let Err(error) = self.exec_statement_inner(stmt, &mut value, name, num_records) else {
             return;
         };
 
@@ -465,8 +487,7 @@ impl PostgresWorker {
         // transaction and a fresh encode, which `write_batch` drives.  Until
         // then, the connector is unhealthy.  If `write_batch` gives up, then
         // `batch_end` reports the dropped batch as an error.
-        if e.should_retry() {
-            let error = e.inner();
+        if self.transaction_state == TransactionState::Lost {
             tracing::warn!(
                 "postgres: worker-thread-{} could not run a statement, so it writes the batch again: {error:#}",
                 self.health.worker
@@ -485,7 +506,7 @@ impl PostgresWorker {
             self.endpoint_id,
             &self.endpoint_name,
             false,
-            e.inner(),
+            error,
             Some("pg_exec"),
         );
     }
@@ -496,7 +517,7 @@ impl PostgresWorker {
         value: &mut Vec<u8>,
         name: &'static str,
         num_records: usize,
-    ) -> Result<(), BackoffError> {
+    ) -> AnyResult<()> {
         if value.last() != Some(&b']') {
             value.push(b']');
         }
@@ -505,46 +526,27 @@ impl PostgresWorker {
             return Ok(());
         }
 
-        let v: &str = std::str::from_utf8(value.as_slice()).map_err(|e| {
-            BackoffError::Permanent(anyhow!("record contains non utf-8 characters: {e}"))
-        })?;
+        let v: &str = std::str::from_utf8(value.as_slice())
+            .map_err(|e| anyhow!("record contains non utf-8 characters: {e}"))?;
 
         let result = {
             let _call = self.health.call(name);
-            self.transaction()
-                .map_err(BackoffError::Permanent)?
-                .execute(&stmt, &[&v])
+            self.transaction()?.execute(&stmt, &[&v])
         };
 
         if let Err(e) = result {
-            // Report only a prefix of the payload: it holds a whole batch of
-            // records, up to `max_buffer_size`, which is far too large
-            // to keep in the error list served by `/stats`. The postgres error
-            // below the context embeds the failing row, so a fixed prefix
-            // bound can push the whole message past MAX_CONNECTOR_ERROR_LEN;
-            // give the prefix only the room the error chain leaves over.
-            const ERRMSG_HEADROOM_BYTES: usize = 512;
             let error = BackoffError::from(e);
-            let cause = error.message();
-            let payload_prefix_budget = MAX_CONNECTOR_ERROR_LEN
-                .saturating_sub(error.message_len() + ERRMSG_HEADROOM_BYTES)
-                .min(MAX_RECORD_LEN_IN_ERRMSG);
-            let error = error.context(format!(
-                "while executing {name} statement for {num_records} record(s) ({} bytes), which start with: {}",
-                v.len(),
-                truncate_ellipse(v, payload_prefix_budget, "...")
-            ));
-
-            // Transaction state is decided by whether the error is retry-able.
-            self.transaction_state = if error.should_retry() {
-                self.lost_cause = Some(cause);
+            let retry = error.should_retry();
+            let source = error.into_source();
+            self.transaction_state = if retry {
+                // Save the classification for later retries. The server detail can quote a row.
+                self.lost_cause = Some(source.to_string());
                 TransactionState::Lost
             } else {
                 TransactionState::Rejected
             };
             self.discard_attempt_counts();
-
-            return Err(error);
+            return Err(statement_error(name, num_records, v, source).into());
         }
 
         // Count what this statement wrote. The transaction still has to commit
@@ -1452,13 +1454,11 @@ impl CommandHandler for PostgresOutputEndpointCommandHandler {
     fn command(&self, command: serde_json::Value) -> AnyResult<serde_json::Value> {
         let command = serde_json::from_value::<PostgresOutputEndpointCommand>(command.clone())
             .map_err(|e| {
-                let command = truncate_ellipse(
+                RecordError::new(
+                    "Postgres output connector could not parse the command.",
                     &command.to_string(),
-                    MAX_RECORD_LEN_IN_ERRMSG,
-                    "...",
+                    Some(e.into()),
                 )
-                .into_owned();
-                anyhow!("Postgres output connector failed to parse command '{command}' with the following error: {e}")
             })?;
 
         match command {
@@ -4157,6 +4157,50 @@ pub mod tests {
             let got = query_all(&mut client);
             assert_eq!(got, records);
         }
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use feldera_adapterlib::format::find_record_error;
+
+    #[test]
+    fn statement_quotes_bounded_payload() {
+        let detail = "s".repeat(MAX_CONNECTOR_ERROR_LEN / 2);
+        let payload = "日".repeat(MAX_RECORD_LEN_IN_ERRMSG);
+        let error = anyhow::Error::new(statement_error("insert", 8, &payload, anyhow!("{detail}")));
+        let record = find_record_error(&error).unwrap().record();
+        assert!(record.ends_with("...") && payload.starts_with(record.trim_end_matches("...")));
+        let message = format!("{error:#}");
+        assert!(message.starts_with(&format!(
+            "while executing insert statement for 8 record(s) ({} bytes)",
+            payload.len()
+        )));
+        assert!(message.ends_with(&detail));
+        assert!(message.len() <= MAX_CONNECTOR_ERROR_LEN);
+    }
+
+    #[test]
+    fn bad_command_quotes_payload() {
+        let handler = PostgresOutputEndpointCommandHandler {
+            extra_columns: Default::default(),
+            allowed_extra_column_names: Default::default(),
+        };
+        let command = serde_json::json!({"bad": "command-value"});
+        let error = handler.command(command.clone()).unwrap_err();
+        assert_eq!(
+            find_record_error(&error).unwrap().record(),
+            command.to_string()
+        );
+        assert!(
+            error
+                .chain()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("unknown variant")
+        );
     }
 }
 

@@ -864,8 +864,65 @@ impl OutputConsumer for PostprocessedConsumer {
 /// intends).
 pub const MAX_DUPLICATES: i64 = 1_000_000;
 
-/// Maximum length in bytes of a record in a parse error message.
+/// Maximum length in bytes of a record in a connector error message.
 pub const MAX_RECORD_LEN_IN_ERRMSG: usize = 4096;
+
+/// A connector error that quotes a record.
+#[derive(Debug)]
+pub struct RecordError {
+    description: String,
+    record: String,
+    source: Option<anyhow::Error>,
+}
+
+impl RecordError {
+    /// Keep row data in `record`. The description can contain names and counts.
+    pub fn new(
+        description: impl Into<String>,
+        record: &str,
+        source: Option<anyhow::Error>,
+    ) -> Self {
+        Self {
+            description: description.into(),
+            record: truncate_with_ellipsis(record, MAX_RECORD_LEN_IN_ERRMSG).into_owned(),
+            source,
+        }
+    }
+
+    /// Return the record as it appears in the message.
+    pub fn record(&self) -> &str {
+        &self.record
+    }
+
+    /// Return the text before the record, the record, and the text after it.
+    pub fn message_parts(&self) -> (String, &str, &'static str) {
+        (
+            format!("{}\n{INVALID_FRAGMENT_MARKER} '", self.description),
+            &self.record,
+            "'",
+        )
+    }
+}
+
+impl Display for RecordError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
+        let (before, record, after) = self.message_parts();
+        write!(f, "{before}{record}{after}")
+    }
+}
+
+impl StdError for RecordError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.source.as_ref().map(|source| source.as_ref())
+    }
+}
+
+/// Find the first error in the chain that quotes a record.
+pub fn find_record_error(error: &anyhow::Error) -> Option<&RecordError> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RecordError>())
+}
 
 /// Error parsing input data.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -1249,6 +1306,23 @@ mod test {
     use std::sync::{Arc, Mutex};
 
     use super::{BufferSize, InputBuffer, MAX_RECORD_LEN_IN_ERRMSG, ParseError};
+
+    #[test]
+    fn output_record_error() {
+        let prefix = "x".repeat(MAX_RECORD_LEN_IN_ERRMSG - 4);
+        let record = format!("{prefix}日日");
+        let error =
+            super::RecordError::new("cannot write", &record, Some(anyhow::anyhow!("source")));
+        let error = anyhow::Error::new(error)
+            .context("statement")
+            .context("worker");
+        let quoted = super::find_record_error(&error).unwrap();
+        assert_eq!(quoted.message_parts().1, format!("{prefix}..."));
+        assert_eq!(
+            format!("{error:#}"),
+            format!("worker: statement: cannot write\nInvalid fragment: '{prefix}...': source")
+        );
+    }
 
     #[test]
     fn text_record_limit() {

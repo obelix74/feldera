@@ -1081,6 +1081,20 @@ impl DetailedError for ControllerError {
             Self::EncodeError { endpoint_name, .. } => {
                 Some(format!("encode error on output endpoint '{endpoint_name}'"))
             }
+            Self::InputTransportError {
+                endpoint_name,
+                error,
+                ..
+            } if crate::format::find_record_error(error).is_some() => Some(format!(
+                "transport error on input endpoint '{endpoint_name}'"
+            )),
+            Self::OutputTransportError {
+                endpoint_name,
+                error,
+                ..
+            } if crate::format::find_record_error(error).is_some() => Some(format!(
+                "transport error on output endpoint '{endpoint_name}'"
+            )),
             _ => None,
         }
     }
